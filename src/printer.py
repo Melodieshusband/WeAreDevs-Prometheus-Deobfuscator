@@ -184,7 +184,7 @@ class Printer:
                     parts.append(f"[{self.render_expr(field.key)}] = {self.render_expr(field.value)}")
             return "{ " + ", ".join(parts) + " }"
         if isinstance(expr, FunctionExpr):
-            params = ", ".join(expr.params) + ("..." if expr.is_vararg else "")
+            params = ", ".join(expr.params) + ((", ..." if expr.params else "...") if expr.is_vararg else "")
             inner = self.render_block(expr.body, self.depth + 1)
             body = f"\n{inner}\n" if inner else "\n"
             return f"function({params}){body}{INDENT * self.depth}end"

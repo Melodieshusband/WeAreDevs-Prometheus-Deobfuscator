@@ -103,6 +103,11 @@ def _find_initial(functions) -> int | None:
                 and isinstance(item.targets[0], Name) and item.targets[0].name == target.name
                 and len(item.exprs) == 1 and _int(item.exprs[0]) is not None
             ]
+            for item in _walk(stats):
+                if isinstance(item, LocalAssign) and target.name in item.names:
+                    position = item.names.index(target.name)
+                    if position < len(item.exprs) and _int(item.exprs[position]) is not None:
+                        values.append(_int(item.exprs[position]))
             if len(values) == 1:
                 return values[0]
     return None
@@ -178,6 +183,8 @@ class _Decryptor:
         })
         if isinstance(rebuilt, Call):
             args = rebuilt.args
+            if len(args) == 4 and isinstance(args[2], String) and _int(args[3]) is not None:
+                args = args[2:]
             if (
                 len(args) == 2 and isinstance(args[0], String) and _int(args[1]) is not None
                 and _looks_like_decryptor(rebuilt.func) and _int(args[1]) >= 2 ** 30
@@ -378,8 +385,10 @@ class _Decryptor:
         return rebuilt
 
 
-def decrypt_constants(function_stats: list) -> tuple[list, DecryptReport]:
+def decrypt_constants(function_stats: list, root=None) -> tuple[list, DecryptReport]:
     params = extract_params(function_stats)
+    if params is None and root is not None:
+        params = extract_params([root])
     if params is None:
         return function_stats, DecryptReport()
     worker = _Decryptor(params)

@@ -4,8 +4,8 @@ import dataclasses
 from dataclasses import dataclass
 
 from .ast_nodes import (
-    Assign, BinOp, Call, FunctionExpr, Index, Name, Nil, Number, NumericFor,
-    Paren, Return, Table, While,
+    Assign, BinOp, Call, Field, FunctionExpr, Index, MethodCall, Name, Nil, Number, NumericFor,
+    Paren, Return, Table, Vararg, While,
 )
 from .strings_layer import _walk
 
@@ -18,6 +18,7 @@ CELLS = "_cells"
 ALLOC = "_alloc"
 RELEASE = "_release"
 RET = "_ret"
+PACK = "_pack"
 
 
 @dataclass
@@ -35,12 +36,14 @@ class Roles:
     release: str | None = None
     retain: str | None = None
     ret_reg: str | None = None
+    call: str | None = None
+    pack: str | None = None
 
     def rename_map(self, registers: set[str]) -> dict[str, str]:
         pairs = {
             self.args: ARGS, self.slots: SLOTS, self.env: ENV, self.unpack: UNPACK,
             self.select: SELECT, self.cells: CELLS, self.alloc: ALLOC,
-            self.release: RELEASE, self.ret_reg: RET,
+            self.release: RELEASE, self.ret_reg: RET, self.pack: PACK,
         }
         result: dict[str, str] = {}
         for old, new in pairs.items():
@@ -106,6 +109,43 @@ def _is_retain(fn: FunctionExpr) -> bool:
     return any(isinstance(item, NumericFor) for item in _walk(fn.body))
 
 
+def _is_call_wrapper(fn: FunctionExpr) -> bool:
+    if len(fn.params) < 2 or not fn.is_vararg or not fn.body.stats:
+        return False
+    last = fn.body.stats[-1]
+    if not (isinstance(last, Return) and len(last.exprs) == 1 and isinstance(last.exprs[0], Call)):
+        return False
+    call = last.exprs[0]
+    return (
+        isinstance(call.func, Name) and call.func.name == fn.params[0]
+        and len(call.args) == 1 and isinstance(call.args[0], Vararg)
+    )
+
+
+def _is_pack(fn: FunctionExpr) -> bool:
+    if fn.params or not fn.is_vararg or len(fn.body.stats) != 1:
+        return False
+    only = fn.body.stats[0]
+    if not (isinstance(only, Return) and len(only.exprs) == 1 and isinstance(only.exprs[0], Table)):
+        return False
+    fields = only.exprs[0].fields
+    return bool(fields) and fields[-1].key is None and isinstance(fields[-1].value, Vararg)
+
+
+def unwrap_calls(node, name: str):
+    if isinstance(node, list):
+        return [unwrap_calls(item, name) for item in node]
+    if not dataclasses.is_dataclass(node) or isinstance(node, type):
+        return node
+    rebuilt = type(node)(**{f.name: unwrap_calls(getattr(node, f.name), name) for f in dataclasses.fields(node)})
+    if isinstance(rebuilt, Call) and isinstance(rebuilt.func, Name) and rebuilt.func.name == name and len(rebuilt.args) >= 2:
+        target = rebuilt.args[0]
+        if not isinstance(target, (Name, Index, Field, Call, MethodCall, Paren)):
+            target = Paren(target)
+        return Call(target, rebuilt.args[2:])
+    return rebuilt
+
+
 def _classify_argument(expr) -> str | None:
     expr = _strip(expr)
     names = _names(expr)
@@ -162,8 +202,17 @@ def find_roles(root, dispatcher) -> Roles | None:
             elif kind == "env":
                 roles.env = param
 
+    if len(disp_fn.params) >= 5:
+        roles.env = disp_fn.params[4]
+
     for target, expr in zip(host.targets, host.exprs):
         if not isinstance(target, Name) or not isinstance(expr, FunctionExpr):
+            continue
+        if _is_call_wrapper(expr):
+            roles.call = target.name
+            continue
+        if _is_pack(expr):
+            roles.pack = target.name
             continue
         alloc = _is_alloc(expr)
         if alloc is not None:

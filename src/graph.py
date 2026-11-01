@@ -6,8 +6,9 @@ from dataclasses import dataclass, field
 
 from .ast_nodes import Assign, Call, Expr, FunctionExpr, Index, LocalAssign, Name, Stat, String
 from .dispatcher import Dispatcher, find_dispatcher
-from .roles import ALLOC, ARGS, CELLS, ENV, RELEASE, RET, SELECT, SLOTS, UNPACK, Roles, find_roles, rename_names
+from .roles import ALLOC, ARGS, CELLS, ENV, RELEASE, RET, SELECT, SLOTS, UNPACK, Roles, find_roles, rename_names, unwrap_calls
 from .strings_layer import _walk
+from .fold import ConstFoldError, try_eval_const
 from .transitions import EXIT, Jump, _as_int, extract_transition
 
 EXIT_NODE = -1
@@ -59,6 +60,18 @@ class Cfg:
     roles: Roles | None = None
 
 
+def _as_number(expr: Expr) -> float | int | None:
+    try:
+        value = try_eval_const(expr)
+    except ConstFoldError:
+        return None
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return value
+    return None
+
+
 def _holds(cond: Expr, state_var: str, value: int) -> bool | None:
     from .ast_nodes import BinOp
 
@@ -66,10 +79,10 @@ def _holds(cond: Expr, state_var: str, value: int) -> bool | None:
         return None
     left, right = cond.left, cond.right
     if isinstance(left, Name) and left.name == state_var:
-        other = _as_int(right)
+        other = _as_number(right)
         return None if other is None else _COMPARE[cond.op](value, other)
     if isinstance(right, Name) and right.name == state_var:
-        other = _as_int(left)
+        other = _as_number(left)
         return None if other is None else _COMPARE[cond.op](other, value)
     return None
 
@@ -105,6 +118,18 @@ def _contains_call_to(node: object, name: str) -> bool:
     return False
 
 
+def _forwards_state(function_expr: FunctionExpr, name: str) -> bool:
+    if not function_expr.params:
+        return False
+    first = function_expr.params[0]
+    for item in _walk(function_expr.body):
+        if isinstance(item, Call) and isinstance(item.func, Name) and item.func.name == name and item.args:
+            head = item.args[0]
+            if isinstance(head, Name) and head.name == first:
+                return True
+    return False
+
+
 def _inner_closure_params(body) -> tuple[list[str], bool] | None:
     for stat in body.stats:
         if isinstance(stat, LocalAssign) and len(stat.exprs) == 1 and isinstance(stat.exprs[0], FunctionExpr):
@@ -137,7 +162,7 @@ def _find_dispatcher_info(root, dispatcher: Dispatcher):
                     continue
                 if other_position >= len(node.targets) or not isinstance(node.targets[other_position], Name):
                     continue
-                if len(other.params) == 2 and _contains_call_to(other.body, name):
+                if len(other.params) >= 2 and _forwards_state(other, name):
                     params = _inner_closure_params(other.body)
                     factories[node.targets[other_position].name] = params if params is not None else ([], True)
             return name, factories, _dispatcher_registers(expr)
@@ -159,7 +184,10 @@ def build_cfg(root) -> Cfg:
     registers = [mapping.get(name, name) for name in registers]
     nodes: list[CfgNode] = []
     for leaf in dispatcher.leaves:
-        renamed = rename_names(leaf.stats, mapping)
+        stats_in = leaf.stats
+        if roles is not None and roles.call:
+            stats_in = unwrap_calls(stats_in, roles.call)
+        renamed = rename_names(stats_in, mapping)
         body, jump = extract_transition(renamed, dispatcher.state_var, exit_check)
         nodes.append(CfgNode(index=leaf.index, body=body, jump=jump))
 

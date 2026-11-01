@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import Callable
 
 from .strings_layer import _walk
-from .ast_nodes import Assign, BinOp, Expr, FunctionExpr, LocalAssign, Name, Number, Stat, UnOp
+from .ast_nodes import Assign, BinOp, Expr, FunctionExpr, LocalAssign, Name, Nil, Number, Stat, UnOp
 from .fold import ConstFoldError, try_eval_const
 
 
@@ -40,6 +40,8 @@ def _target(expr: Expr, exit_check: Callable[[Expr], bool] | None) -> int | None
     const = _as_int(expr)
     if const is not None:
         return const
+    if isinstance(expr, Nil):
+        return EXIT
     if exit_check is not None and exit_check(expr):
         return EXIT
     return None
@@ -47,6 +49,9 @@ def _target(expr: Expr, exit_check: Callable[[Expr], bool] | None) -> int | None
 
 def classify_jump(expr: Expr, exit_check: Callable[[Expr], bool] | None = None) -> Jump:
     if exit_check is not None and exit_check(expr):
+        return Jump(kind="exit", target=EXIT, raw=expr)
+
+    if isinstance(expr, Nil):
         return Jump(kind="exit", target=EXIT, raw=expr)
 
     const = _as_int(expr)

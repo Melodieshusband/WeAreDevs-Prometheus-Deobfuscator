@@ -7,6 +7,7 @@ from .lift import lift_program
 from .clean import clean_program
 from .cleanup import cleanup_function
 from .constants import decrypt_constants
+from .constarray import find_constant_array, inline_constant_array
 from .structure import structure_function
 from .lexer import LuaLexError
 from .parser import LuaParseError, parse_lua
@@ -94,9 +95,9 @@ def build_cfg_report(cfg):
     return "\n".join(lines) + "\n"
 
 
-def build_structured_output(cfg):
+def build_structured_output(cfg, root=None):
     printer = Printer()
-    parts = ["local ENV = getfenv and getfenv() or _ENV", "local unpack = unpack or table.unpack", ""]
+    parts = ["local ENV = getfenv and getfenv() or _ENV", "local unpack = unpack or table.unpack", "local _pack = table.pack or function(...) return { n = select(\"#\", ...), ... } end", ""]
     stats = {"structured": 0, "state_machine": 0, "failed": 0}
     results = []
     for function in cfg.functions:
@@ -110,7 +111,15 @@ def build_structured_output(cfg):
         stats["structured" if result.structured else "state_machine"] += 1
         results.append(result)
 
-    bodies, decrypt_report = decrypt_constants([r.stats for r in results])
+    if root is not None:
+        found_array = find_constant_array(root)
+        if found_array is not None:
+            array_name, array_items = found_array
+            reserved = set(cfg.registers)
+            for result in results:
+                result.stats = inline_constant_array(result.stats, array_name, array_items, reserved)
+                result.prologue = inline_constant_array(result.prologue, array_name, array_items, reserved)
+    bodies, decrypt_report = decrypt_constants([r.stats for r in results], root)
     for result, body in zip(results, bodies):
         result.stats = cleanup_function(body)
     stats["decrypted_strings"] = decrypt_report.decrypted
@@ -140,6 +149,8 @@ def build_structured_output(cfg):
             header.append("local ENV = getfenv and getfenv() or _ENV")
         if "unpack" in names:
             header.append("local unpack = unpack or table.unpack")
+        if "_pack" in names:
+            header.append("local _pack = table.pack or function(...) return { n = select(\"#\", ...), ... } end")
         body = "\n".join(printer.render_stat(stat, 0) for stat in lifted)
         lifted_text = "\n".join(header + ([""] if header else []) + [body]) + "\n"
         stats["lifted_closures"] = lift_report.lifted
@@ -160,6 +171,8 @@ def build_structured_output(cfg):
                 header.append("local ENV = getfenv and getfenv() or _ENV")
             if "unpack" in names:
                 header.append("local unpack = unpack or table.unpack")
+            if "_pack" in names:
+                header.append("local _pack = table.pack or function(...) return { n = select(\"#\", ...), ... } end")
             body = "\n".join(printer.render_stat(stat, 0) for stat in clean_stats)
             clean_text = "\n".join(header + ([""] if header else []) + [body]) + "\n"
             stats["tamper_branch_found"] = found
@@ -213,7 +226,7 @@ def run(path: Path, output_dir: Path, with_blocks: bool = True) -> list[Path]:
         else:
             save(f"{stem}.blocks.txt", build_block_report(cfg))
             save(f"{stem}.cfg.txt", build_cfg_report(cfg))
-            structured_text, structured_stats, lifted_text, clean_text = build_structured_output(cfg)
+            structured_text, structured_stats, lifted_text, clean_text = build_structured_output(cfg, folded)
             save(f"{stem}.structured.lua", structured_text)
             if lifted_text is not None:
                 save(f"{stem}.lifted.lua", lifted_text)

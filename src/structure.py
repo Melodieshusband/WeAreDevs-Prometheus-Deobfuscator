@@ -416,6 +416,8 @@ def _rewrite(node, registers: set[str], params: list[str], vararg: bool):
             return Name("select")
         if rebuilt.name == UNPACK:
             return Name("unpack")
+        if rebuilt.name == ENV:
+            return Name("ENV")
         if rebuilt.name == ARGS:
             return Name("T")
     return rebuilt
