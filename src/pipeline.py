@@ -4,7 +4,8 @@ from pathlib import Path
 from .ast_nodes import Name
 from .graph import build_cfg
 from .lift import lift_program
-from .clean import clean_program
+from .clean import clean_program, scalarize_spill_tables
+from .simplify import simplify_stats
 from .cleanup import cleanup_function
 from .constants import decrypt_constants
 from .constarray import find_constant_array, inline_constant_array
@@ -95,6 +96,38 @@ def build_cfg_report(cfg):
     return "\n".join(lines) + "\n"
 
 
+def _inline_all_blocks(stats):
+    import dataclasses
+    from .ast_nodes import Block, If, Do, While, Repeat, NumericFor, GenericFor, FunctionExpr
+
+    def walk_expr(node):
+        if isinstance(node, list):
+            return [walk_expr(x) for x in node]
+        if isinstance(node, FunctionExpr):
+            return FunctionExpr(node.params, node.is_vararg, Block(_inline_all_blocks(node.body.stats)))
+        if not dataclasses.is_dataclass(node) or isinstance(node, type):
+            return node
+        return type(node)(**{f.name: walk_expr(getattr(node, f.name)) for f in dataclasses.fields(node)})
+
+    out = simplify_stats(stats, set(), False)
+    rebuilt = []
+    for st in out:
+        if isinstance(st, If):
+            from .ast_nodes import IfClause
+            clauses = [IfClause(walk_expr(c.cond), Block(_inline_all_blocks(c.body.stats))) for c in st.clauses]
+            orelse = Block(_inline_all_blocks(st.orelse.stats)) if st.orelse is not None else None
+            rebuilt.append(If(clauses, orelse))
+        elif isinstance(st, (While, Repeat, NumericFor, GenericFor, Do)):
+            vals = {}
+            for f in dataclasses.fields(st):
+                v = getattr(st, f.name)
+                vals[f.name] = Block(_inline_all_blocks(v.stats)) if isinstance(v, Block) else walk_expr(v)
+            rebuilt.append(type(st)(**vals))
+        else:
+            rebuilt.append(walk_expr(st))
+    return rebuilt
+
+
 def build_structured_output(cfg, root=None):
     printer = Printer()
     parts = ["local ENV = getfenv and getfenv() or _ENV", "local unpack = unpack or table.unpack", "local _pack = table.pack or function(...) return { n = select(\"#\", ...), ... } end", ""]
@@ -119,6 +152,8 @@ def build_structured_output(cfg, root=None):
             for result in results:
                 result.stats = inline_constant_array(result.stats, array_name, array_items, reserved)
                 result.prologue = inline_constant_array(result.prologue, array_name, array_items, reserved)
+    for result in results:
+        result.stats = _inline_all_blocks(cleanup_function(scalarize_spill_tables(result.stats)))
     bodies, decrypt_report = decrypt_constants([r.stats for r in results], root)
     for result, body in zip(results, bodies):
         result.stats = cleanup_function(body)

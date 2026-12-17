@@ -212,7 +212,11 @@ def _find_dispatcher_info(root, dispatcher: Dispatcher):
             for fname, fexpr in funcs:
                 if len(fexpr.params) >= 2 and _calls_any(fexpr.body, disp_names):
                     params = _inner_closure_params(fexpr.body)
-                    factories[fname] = params if params is not None else ([], True)
+                    sig = params if params is not None else ([], True)
+                    factories[fname] = sig
+                    for alias_k, alias_v in aliases.items():
+                        if alias_v == fname:
+                            factories[alias_k] = sig
             if factories:
                 return disp_name, factories, _dispatcher_registers(disp_expr)
     return None, {}, []
@@ -231,7 +235,7 @@ def build_cfg(root) -> Cfg:
                 break
     exit_check = _make_exit_check(root)
     roles = find_roles(root, dispatcher)
-    if roles is not None and (roles.alloc and roles.cells and roles.unpack and roles.ret_reg or (roles.unpack and roles.ret_reg and roles.env)):
+    if roles is not None and ((roles.alloc and roles.cells and roles.unpack) or (roles.unpack and roles.env)):
         mapping = roles.rename_map(set(registers))
     else:
         mapping = {

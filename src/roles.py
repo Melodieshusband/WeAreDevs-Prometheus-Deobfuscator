@@ -66,7 +66,7 @@ def _names(expr) -> set[str]:
 
 
 def _is_alloc(fn: FunctionExpr) -> tuple[str, str] | None:
-    if fn.params or len(fn.body.stats) < 3:
+    if len(fn.body.stats) < 3:
         return None
     last = fn.body.stats[-1]
     if not (isinstance(last, Return) and len(last.exprs) == 1 and isinstance(last.exprs[0], Name)):
@@ -84,7 +84,7 @@ def _is_alloc(fn: FunctionExpr) -> tuple[str, str] | None:
 
 
 def _is_release(fn: FunctionExpr) -> tuple[str, str] | None:
-    if len(fn.params) != 1:
+    if not fn.params:
         return None
     if any(isinstance(item, (While, NumericFor)) for item in _walk(fn.body)):
         return None
@@ -217,21 +217,26 @@ def find_roles(root, dispatcher) -> Roles | None:
             enclosing_block = node
             break
 
-    if roles.env is None and enclosing_block is not None:
+    if enclosing_block is not None:
         for stat in enclosing_block.stats:
             if (
                 isinstance(stat, Assign) and len(stat.targets) == 1 and len(stat.exprs) == 1
                 and isinstance(stat.targets[0], Name) and isinstance(stat.exprs[0], Index)
                 and isinstance(stat.exprs[0].obj, Name) and stat.exprs[0].obj.name == "T"
-                and isinstance(stat.exprs[0].key, Number) and stat.exprs[0].key.text == "1"
+                and isinstance(stat.exprs[0].key, Number)
             ):
-                roles.env = stat.targets[0].name
-                break
+                if stat.exprs[0].key.text == "1" and roles.env is None:
+                    roles.env = stat.targets[0].name
+                elif stat.exprs[0].key.text == "2" and roles.unpack is None:
+                    roles.unpack = stat.targets[0].name
+                elif stat.exprs[0].key.text == "6" and roles.select is None:
+                    roles.select = stat.targets[0].name
 
     if roles.env is None and len(disp_fn.params) >= 5:
         roles.env = disp_fn.params[4]
 
     candidates_assign: list[tuple[str, FunctionExpr]] = []
+    block_aliases: dict[str, str] = {}
     for target, expr in zip(host.targets, host.exprs):
         if isinstance(target, Name) and isinstance(expr, FunctionExpr):
             candidates_assign.append((target.name, expr))
@@ -239,31 +244,38 @@ def find_roles(root, dispatcher) -> Roles | None:
         for stat in enclosing_block.stats:
             if stat is host:
                 continue
-            if isinstance(stat, Assign) and len(stat.targets) == 1 and len(stat.exprs) == 1 and isinstance(stat.targets[0], Name) and isinstance(stat.exprs[0], FunctionExpr):
-                candidates_assign.append((stat.targets[0].name, stat.exprs[0]))
-            elif isinstance(stat, LocalAssign) and len(stat.names) == 1 and len(stat.exprs) == 1 and isinstance(stat.exprs[0], FunctionExpr):
-                candidates_assign.append((stat.names[0], stat.exprs[0]))
+            if isinstance(stat, Assign) and len(stat.targets) == 1 and len(stat.exprs) == 1 and isinstance(stat.targets[0], Name):
+                if isinstance(stat.exprs[0], FunctionExpr):
+                    candidates_assign.append((stat.targets[0].name, stat.exprs[0]))
+                elif isinstance(stat.exprs[0], Name):
+                    block_aliases[stat.exprs[0].name] = stat.targets[0].name
+            elif isinstance(stat, LocalAssign) and len(stat.names) == 1 and len(stat.exprs) == 1:
+                if isinstance(stat.exprs[0], FunctionExpr):
+                    candidates_assign.append((stat.names[0], stat.exprs[0]))
+                elif isinstance(stat.exprs[0], Name):
+                    block_aliases[stat.exprs[0].name] = stat.names[0]
 
     for tname, expr in candidates_assign:
+        mapped = block_aliases.get(tname, tname)
         if _is_call_wrapper(expr):
-            roles.call = tname
+            roles.call = mapped
             continue
         if _is_pack(expr):
-            roles.pack = tname
+            roles.pack = mapped
             continue
         alloc = _is_alloc(expr)
         if alloc is not None:
-            roles.alloc = tname
+            roles.alloc = mapped
             roles.refcount = alloc[1]
             continue
         release = _is_release(expr)
         if release is not None:
-            roles.release = tname
+            roles.release = mapped
             roles.refcount = roles.refcount or release[0]
             roles.cells = release[1]
             continue
         if _is_retain(expr):
-            roles.retain = tname
+            roles.retain = mapped
     return roles
 
 

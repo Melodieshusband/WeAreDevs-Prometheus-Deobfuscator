@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 from .ast_nodes import (
     Assign, Block, Break, Call, CallStat, Continue, Do, Expr, Field, FunctionExpr,
-    GenericFor, If, IfClause, Index, LocalAssign, MethodCall, Name, NumericFor,
+    GenericFor, If, IfClause, Index, LocalAssign, MethodCall, Name, Number, NumericFor,
     Repeat, Return, Stat, String, Table, TableField, TrueLit, While,
 )
 from .peephole import _declared, _kills, _reads, _ue, peephole
@@ -584,9 +584,167 @@ def _restore_declarations(result: list[Stat], original: list[Stat]) -> list[Stat
     return [LocalAssign(missing, [])] + result
 
 
+_LUA_IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_LUA_KEYWORDS = {
+    "and", "break", "do", "else", "elseif", "end", "false", "for", "function",
+    "if", "in", "local", "nil", "not", "or", "repeat", "return", "then", "true",
+    "until", "while",
+}
+
+
+def _is_valid_ident(name: str) -> bool:
+    return bool(_LUA_IDENT.match(name)) and name not in _LUA_KEYWORDS
+
+
+def _reconstruct_expr(node, local_scope: set[str]):
+    if isinstance(node, list):
+        return [_reconstruct_expr(item, local_scope) for item in node]
+    if isinstance(node, FunctionExpr):
+        inner_locals, _ = collect_scope(node.body.stats, node.params)
+        return FunctionExpr(
+            node.params,
+            node.is_vararg,
+            Block(_reconstruct_stats(node.body.stats, local_scope | inner_locals)),
+        )
+    if isinstance(node, Block):
+        inner_locals, _ = collect_scope(node.stats, [])
+        return Block(_reconstruct_stats(node.stats, local_scope | inner_locals))
+    if not dataclasses.is_dataclass(node) or isinstance(node, type):
+        return node
+    rebuilt = type(node)(**{
+        f.name: _reconstruct_expr(getattr(node, f.name), local_scope)
+        for f in dataclasses.fields(node)
+    })
+    if isinstance(rebuilt, Index) and isinstance(rebuilt.key, String):
+        key = rebuilt.key.value
+        if _is_valid_ident(key):
+            rebuilt = Field(rebuilt.obj, key)
+    if isinstance(rebuilt, Field) and isinstance(rebuilt.obj, Name) and rebuilt.obj.name in ("ENV", "_env"):
+        if rebuilt.name not in local_scope and _is_valid_ident(rebuilt.name):
+            return Name(rebuilt.name)
+    if (
+        isinstance(rebuilt, Call)
+        and isinstance(rebuilt.func, Name)
+        and rebuilt.func.name == "unpack"
+        and len(rebuilt.args) == 1
+        and isinstance(rebuilt.args[0], Table)
+        and len(rebuilt.args[0].fields) == 1
+        and rebuilt.args[0].fields[0].key is None
+    ):
+        inner_val = rebuilt.args[0].fields[0].value
+        from .ast_nodes import Vararg
+        if not isinstance(inner_val, Vararg):
+            return inner_val
+    if (
+        isinstance(rebuilt, Call)
+        and isinstance(rebuilt.func, Field)
+        and isinstance(rebuilt.func.obj, Name)
+        and rebuilt.args
+        and isinstance(rebuilt.args[0], Name)
+        and rebuilt.args[0].name == rebuilt.func.obj.name
+    ):
+        return MethodCall(rebuilt.func.obj, rebuilt.func.name, rebuilt.args[1:])
+    return rebuilt
+
+
+def _reconstruct_stats(stats: list[Stat], local_scope: set[str]) -> list[Stat]:
+    out = [_reconstruct_expr(s, local_scope) for s in stats]
+    merged: list[Stat] = []
+    i = 0
+    while i < len(out):
+        cur = out[i]
+        if (
+            isinstance(cur, LocalAssign)
+            and not cur.exprs
+            and len(cur.names) == 1
+            and i + 1 < len(out)
+            and isinstance(out[i + 1], Assign)
+            and len(out[i + 1].targets) == 1
+            and len(out[i + 1].exprs) == 1
+            and isinstance(out[i + 1].targets[0], Name)
+            and out[i + 1].targets[0].name == cur.names[0]
+        ):
+            merged.append(LocalAssign([cur.names[0]], [out[i + 1].exprs[0]]))
+            i += 2
+            continue
+        merged.append(cur)
+        i += 1
+    return merged
+
+
+def scalarize_spill_tables(stats: list[Stat]) -> list[Stat]:
+    bad: set[str] = set()
+    counts: dict[str, int] = {}
+    stack: list[object] = [stats]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, list):
+            stack.extend(node)
+            continue
+        if isinstance(node, Index) and isinstance(node.obj, Name):
+            if isinstance(node.key, Number) and node.key.text.isdigit():
+                counts[node.obj.name] = counts.get(node.obj.name, 0) + 1
+                stack.append(node.key)
+                continue
+            bad.add(node.obj.name)
+            stack.append(node.key)
+            continue
+        if isinstance(node, Assign) and len(node.targets) == 1 and len(node.exprs) == 1 and isinstance(node.targets[0], Name) and isinstance(node.exprs[0], Table) and not node.exprs[0].fields:
+            continue
+        if isinstance(node, LocalAssign) and not node.exprs:
+            continue
+        if isinstance(node, LocalAssign) and len(node.names) == 1 and len(node.exprs) == 1 and isinstance(node.exprs[0], Table) and not node.exprs[0].fields:
+            continue
+        if isinstance(node, Name):
+            bad.add(node.name)
+            continue
+        if dataclasses.is_dataclass(node) and not isinstance(node, type):
+            for f in dataclasses.fields(node):
+                stack.append(getattr(node, f.name))
+    candidates = {name for name, cnt in counts.items() if cnt >= 2 and name not in bad}
+    if not candidates:
+        return stats
+    slots: dict[str, set[str]] = {c: set() for c in candidates}
+
+    def rewrite(node):
+        if isinstance(node, list):
+            out = []
+            for item in node:
+                if (
+                    isinstance(item, Assign) and len(item.targets) == 1 and len(item.exprs) == 1
+                    and isinstance(item.targets[0], Name) and item.targets[0].name in candidates
+                    and isinstance(item.exprs[0], Table) and not item.exprs[0].fields
+                ):
+                    continue
+                if (
+                    isinstance(item, LocalAssign) and len(item.names) == 1 and len(item.exprs) == 1
+                    and item.names[0] in candidates
+                    and isinstance(item.exprs[0], Table) and not item.exprs[0].fields
+                ):
+                    continue
+                out.append(rewrite(item))
+            return out
+        if isinstance(node, Index) and isinstance(node.obj, Name) and node.obj.name in candidates and isinstance(node.key, Number) and node.key.text.isdigit():
+            sname = f"_{node.obj.name}_{node.key.text}"
+            slots[node.obj.name].add(sname)
+            return Name(sname)
+        if dataclasses.is_dataclass(node) and not isinstance(node, type):
+            return type(node)(**{f.name: rewrite(getattr(node, f.name)) for f in dataclasses.fields(node)})
+        return node
+
+    rebuilt = rewrite(stats)
+    all_slots = sorted({s for ss in slots.values() for s in ss})
+    if all_slots:
+        rebuilt = [LocalAssign(all_slots, [])] + rebuilt
+    return rebuilt
+
+
 def clean_program(stats: list[Stat]) -> tuple[list[Stat], bool]:
+    stats = scalarize_spill_tables(stats)
     result, found = _clean_program(stats)
-    return _restore_declarations(result, stats), found
+    result = _restore_declarations(result, stats)
+    locals_, _ = collect_scope(result, [])
+    return _reconstruct_stats(result, locals_), found
 
 
 def _clean_program(stats: list[Stat]) -> tuple[list[Stat], bool]:

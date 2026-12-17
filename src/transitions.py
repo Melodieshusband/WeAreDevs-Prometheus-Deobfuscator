@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import Callable
 
 from .strings_layer import _walk
-from .ast_nodes import Assign, BinOp, Expr, FunctionExpr, LocalAssign, Name, Nil, Number, Stat, UnOp
+from .ast_nodes import Assign, BinOp, Expr, FunctionExpr, Index, LocalAssign, Name, Nil, Number, Stat, UnOp
 from .fold import ConstFoldError, try_eval_const
 
 
@@ -121,6 +121,22 @@ def _assigned_names(stat: Stat) -> set[str]:
     return names
 
 
+def _env_key(expr: Expr) -> str | None:
+    if isinstance(expr, Name):
+        return expr.name
+    if isinstance(expr, Index) and isinstance(expr.obj, Name) and isinstance(expr.key, Number):
+        return f"\0idx:{expr.obj.name}:{expr.key.text}"
+    return None
+
+
+def _is_jump_expr(expr: Expr) -> bool:
+    if _is_const_expr(expr):
+        return True
+    if isinstance(expr, BinOp) and expr.op in ("and", "or"):
+        return _is_jump_expr(expr.right) or _is_const_expr(expr.right)
+    return False
+
+
 def _const_environments(stats: list[Stat], state_var: str) -> list[dict[str, Expr]]:
     env: dict[str, Expr] = {}
     result: list[dict[str, Expr]] = []
@@ -129,13 +145,18 @@ def _const_environments(stats: list[Stat], state_var: str) -> list[dict[str, Exp
         if isinstance(stat, (Assign, LocalAssign)):
             targets = stat.targets if isinstance(stat, Assign) else [Name(n) for n in stat.names]
             for position, target in enumerate(targets):
-                if not isinstance(target, Name):
+                key = _env_key(target)
+                if key is None:
                     continue
                 aligned = stat.exprs[position] if position < len(stat.exprs) else None
-                if aligned is not None and _is_const_expr(aligned) and target.name != state_var:
-                    env[target.name] = aligned
+                if aligned is not None and key != state_var:
+                    sub = _substitute(aligned, env)
+                    if _is_jump_expr(sub):
+                        env[key] = sub
+                    else:
+                        env.pop(key, None)
                 else:
-                    env.pop(target.name, None)
+                    env.pop(key, None)
         else:
             for name in _assigned_names(stat):
                 env.pop(name, None)
@@ -145,6 +166,10 @@ def _const_environments(stats: list[Stat], state_var: str) -> list[dict[str, Exp
 def _substitute(node, env: dict[str, Expr]):
     if isinstance(node, Name):
         return env.get(node.name, node)
+    if isinstance(node, Index) and isinstance(node.obj, Name) and isinstance(node.key, Number):
+        key = f"\0idx:{node.obj.name}:{node.key.text}"
+        if key in env:
+            return env[key]
     if isinstance(node, FunctionExpr):
         return node
     if isinstance(node, list):
