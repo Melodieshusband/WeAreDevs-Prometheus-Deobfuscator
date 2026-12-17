@@ -119,7 +119,10 @@ class _Lifter:
                 and isinstance(call.args[0], Name) and call.args[0].name in env
             ):
                 return []
-            return [CallStat(self.rx(call, env, ctx))]
+            lifted_call = self.rx(call, env, ctx)
+            if not isinstance(lifted_call, (Call, MethodCall)):
+                return []
+            return [CallStat(lifted_call)]
         if isinstance(stat, If):
             clauses = []
             envs = []

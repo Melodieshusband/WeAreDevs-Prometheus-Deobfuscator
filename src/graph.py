@@ -5,7 +5,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 
 from .ast_nodes import Assign, Call, Expr, FunctionExpr, Index, LocalAssign, Name, Stat, String
-from .dispatcher import Dispatcher, find_dispatcher
+from .dispatcher import Dispatcher, find_dispatcher, find_dispatcher_candidates
 from .roles import ALLOC, ARGS, CELLS, ENV, RELEASE, RET, SELECT, SLOTS, UNPACK, Roles, find_roles, rename_names, unwrap_calls
 from .strings_layer import _walk
 from .fold import ConstFoldError, try_eval_const
@@ -144,6 +144,13 @@ def _dispatcher_registers(function_expr: FunctionExpr) -> list[str]:
     return []
 
 
+def _calls_any(node: object, names: set[str]) -> bool:
+    for item in _walk(node):
+        if isinstance(item, Call) and isinstance(item.func, Name) and item.func.name in names:
+            return True
+    return False
+
+
 def _find_dispatcher_info(root, dispatcher: Dispatcher):
     for node in _walk(root):
         if not isinstance(node, Assign):
@@ -165,16 +172,66 @@ def _find_dispatcher_info(root, dispatcher: Dispatcher):
                 if len(other.params) >= 2 and _forwards_state(other, name):
                     params = _inner_closure_params(other.body)
                     factories[node.targets[other_position].name] = params if params is not None else ([], True)
-            return name, factories, _dispatcher_registers(expr)
+            if factories:
+                return name, factories, _dispatcher_registers(expr)
+
+    from .ast_nodes import Block
+    for node in _walk(root):
+        if not isinstance(node, Block):
+            continue
+        disp_name = None
+        disp_expr = None
+        aliases: dict[str, str] = {}
+        funcs: list[tuple[str, FunctionExpr]] = []
+        for stat in node.stats:
+            if isinstance(stat, Assign) and len(stat.targets) == 1 and len(stat.exprs) == 1 and isinstance(stat.targets[0], Name):
+                tname = stat.targets[0].name
+                rhs = stat.exprs[0]
+                if isinstance(rhs, Name):
+                    aliases[tname] = rhs.name
+                elif isinstance(rhs, FunctionExpr):
+                    if disp_expr is None and any(item is dispatcher.while_stat for item in _walk(rhs)):
+                        disp_name = tname
+                        disp_expr = rhs
+                    else:
+                        funcs.append((tname, rhs))
+            elif isinstance(stat, LocalAssign) and len(stat.names) == 1 and len(stat.exprs) == 1:
+                tname = stat.names[0]
+                rhs = stat.exprs[0]
+                if isinstance(rhs, Name):
+                    aliases[tname] = rhs.name
+                elif isinstance(rhs, FunctionExpr):
+                    if disp_expr is None and any(item is dispatcher.while_stat for item in _walk(rhs)):
+                        disp_name = tname
+                        disp_expr = rhs
+                    else:
+                        funcs.append((tname, rhs))
+        if disp_name is not None and disp_expr is not None:
+            disp_names = {disp_name} | {k for k, v in aliases.items() if v == disp_name}
+            factories = {}
+            for fname, fexpr in funcs:
+                if len(fexpr.params) >= 2 and _calls_any(fexpr.body, disp_names):
+                    params = _inner_closure_params(fexpr.body)
+                    factories[fname] = params if params is not None else ([], True)
+            if factories:
+                return disp_name, factories, _dispatcher_registers(disp_expr)
     return None, {}, []
 
 
 def build_cfg(root) -> Cfg:
-    dispatcher = find_dispatcher(root)
-    exit_check = _make_exit_check(root)
+    candidates = find_dispatcher_candidates(root)
+    dispatcher = candidates[0]
     dispatcher_name, factory_params, registers = _find_dispatcher_info(root, dispatcher)
+    if not factory_params and len(candidates) > 1:
+        for candidate in candidates[1:]:
+            c_name, c_factories, c_regs = _find_dispatcher_info(root, candidate)
+            if c_factories:
+                dispatcher = candidate
+                dispatcher_name, factory_params, registers = c_name, c_factories, c_regs
+                break
+    exit_check = _make_exit_check(root)
     roles = find_roles(root, dispatcher)
-    if roles is not None and roles.alloc and roles.cells and roles.unpack and roles.ret_reg:
+    if roles is not None and (roles.alloc and roles.cells and roles.unpack and roles.ret_reg or (roles.unpack and roles.ret_reg and roles.env)):
         mapping = roles.rename_map(set(registers))
     else:
         mapping = {

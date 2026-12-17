@@ -219,18 +219,50 @@ def run(path: Path, output_dir: Path, with_blocks: bool = True) -> list[Path]:
     save(f"{stem}.clean.lua", text)
 
     if with_blocks:
-        try:
-            cfg = build_cfg(folded)
-        except ValueError as error:
-            print(f"{path.name}: dispatcher not found ({error})", file=sys.stderr)
-        else:
-            save(f"{stem}.blocks.txt", build_block_report(cfg))
-            save(f"{stem}.cfg.txt", build_cfg_report(cfg))
-            structured_text, structured_stats, lifted_text, clean_text = build_structured_output(cfg, folded)
-            save(f"{stem}.structured.lua", structured_text)
-            if lifted_text is not None:
-                save(f"{stem}.lifted.lua", lifted_text)
-            if clean_text is not None:
-                save(f"{stem}.script.lua", clean_text)
-            print(f"{path.name}: structured functions {structured_stats}", file=sys.stderr)
+        current_tree = folded
+        current_cfg = None
+        last_structured = None
+        last_lifted = None
+        last_clean = None
+        last_stats = None
+        for layer_idx in range(4):
+            try:
+                cfg = build_cfg(current_tree)
+            except ValueError as error:
+                if layer_idx == 0:
+                    print(f"{path.name}: dispatcher not found ({error})", file=sys.stderr)
+                break
+            if not cfg.functions:
+                if layer_idx == 0:
+                    current_cfg = cfg
+                break
+            structured_text, structured_stats, lifted_text, clean_text = build_structured_output(cfg, current_tree)
+            if clean_text is None and layer_idx > 0:
+                break
+            current_cfg = cfg
+            last_structured = structured_text
+            last_lifted = lifted_text
+            last_clean = clean_text
+            last_stats = structured_stats
+            if clean_text is None:
+                break
+            try:
+                next_tree = fold_block(parse_lua(clean_text))
+                rep_next = decode_string_layer(next_tree)
+                if rep_next.found:
+                    next_tree = fold_block(next_tree)
+                current_tree = next_tree
+            except (LuaParseError, LuaLexError, RecursionError):
+                break
+        if current_cfg is not None:
+            save(f"{stem}.blocks.txt", build_block_report(current_cfg))
+            save(f"{stem}.cfg.txt", build_cfg_report(current_cfg))
+            if last_structured is not None:
+                save(f"{stem}.structured.lua", last_structured)
+            if last_lifted is not None:
+                save(f"{stem}.lifted.lua", last_lifted)
+            if last_clean is not None:
+                save(f"{stem}.script.lua", last_clean)
+            if last_stats is not None:
+                print(f"{path.name}: structured functions {last_stats}", file=sys.stderr)
     return written

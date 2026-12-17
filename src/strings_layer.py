@@ -44,29 +44,66 @@ def _number(expr: Expr) -> int | float | None:
     return None
 
 
+_FIELDS_CACHE: dict[type, tuple[str, ...]] = {}
+
+
+def _field_names(cls: type) -> tuple[str, ...]:
+    cached = _FIELDS_CACHE.get(cls)
+    if cached is not None:
+        return cached
+    dc_fields = getattr(cls, "__dataclass_fields__", None)
+    if dc_fields is None:
+        _FIELDS_CACHE[cls] = ()
+        return ()
+    names = tuple(dc_fields.keys())
+    _FIELDS_CACHE[cls] = names
+    return names
+
+
 def _children(node: object):
-    if not dataclasses.is_dataclass(node):
+    if isinstance(node, type):
         return
-    for item in dataclasses.fields(node):
-        yield from _flatten(getattr(node, item.name))
+    names = _field_names(type(node))
+    if not names:
+        return
+    for name in names:
+        val = getattr(node, name)
+        if isinstance(val, list):
+            yield from _flatten(val)
+        elif not isinstance(val, type) and _field_names(type(val)):
+            yield val
 
 
 def _flatten(value: object):
     if isinstance(value, list):
         for element in value:
-            yield from _flatten(element)
-    elif dataclasses.is_dataclass(value) and not isinstance(value, type):
+            if isinstance(element, list):
+                yield from _flatten(element)
+            elif not isinstance(element, type) and _field_names(type(element)):
+                yield element
+    elif not isinstance(value, type) and _field_names(type(value)):
         yield value
 
 
 def _walk(node: object):
-    if isinstance(node, list):
-        for element in node:
-            yield from _walk(element)
-        return
-    yield node
-    for child in _children(node):
-        yield from _walk(child)
+    stack = [node]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, list):
+            for i in range(len(cur) - 1, -1, -1):
+                stack.append(cur[i])
+            continue
+        yield cur
+        if isinstance(cur, type):
+            continue
+        names = _field_names(type(cur))
+        if names:
+            for i in range(len(names) - 1, -1, -1):
+                val = getattr(cur, names[i])
+                if isinstance(val, list):
+                    stack.append(val)
+                elif not isinstance(val, type) and _field_names(type(val)):
+                    stack.append(val)
 
 
 def _all_blocks(root: Block):

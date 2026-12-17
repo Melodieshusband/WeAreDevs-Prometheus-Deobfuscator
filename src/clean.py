@@ -167,9 +167,10 @@ def _escaped_names(node, aliases: dict[str, str]) -> set[str]:
 
 
 class _Dce:
-    def __init__(self, locals_: set[str], aliases: dict[str, str]) -> None:
+    def __init__(self, locals_: set[str], aliases: dict[str, str], captured: set[str] | None = None) -> None:
         self.locals = locals_
         self.aliases = aliases
+        self.captured = captured or set()
         self.flow: dict[str, str] = {}
 
     def callee_path(self, func) -> str | None:
@@ -247,7 +248,7 @@ class _Dce:
         return self.check_removable(stat, live, in_loop)
 
     def check_removable(self, stat: Stat, live: set[str], in_loop: bool = False) -> bool:
-        if isinstance(stat, (Assign, LocalAssign)) and stat.exprs and all(_is_simple(e) for e in stat.exprs):
+        if isinstance(stat, LocalAssign) and stat.exprs and all(_is_simple(e) for e in stat.exprs):
             if not all(_is_vm_cell(n) for n in _target_names(stat)):
                 return False
         if isinstance(stat, Assign):
@@ -391,9 +392,10 @@ class _Dce:
             self.flow = env
             return type(stat)(**values), inner
         new = self.expr(stat)
+        extra = self.captured if (self.captured and any(isinstance(n, (Call, MethodCall, FunctionExpr, Return)) for n in _walk(new))) else set()
         if isinstance(new, Return):
-            return new, _ue(new)
-        return new, (live - _kills(new)) | _ue(new)
+            return new, _ue(new) | extra
+        return new, (live - _kills(new)) | _ue(new) | extra
 
     def expr(self, node):
         if isinstance(node, list):
@@ -426,29 +428,42 @@ def _prune_declarations(stats: list[Stat]) -> list[Stat]:
     return result
 
 
+def _captured_vars(stats: list[Stat]) -> set[str]:
+    found: set[str] = set()
+    for node in _scope_nodes(stats):
+        if isinstance(node, FunctionExpr):
+            found |= _free_names(node)
+    return found
+
+
 def dce_function(fn: FunctionExpr) -> FunctionExpr:
     locals_, aliases = collect_scope(fn.body.stats, fn.params)
-    engine = _Dce(locals_, aliases)
+    captured = _captured_vars(fn.body.stats) & locals_
+    engine = _Dce(locals_, aliases, captured)
     body, _ = engine.block(fn.body.stats, set())
     return FunctionExpr(fn.params, fn.is_vararg, Block(_prune_declarations(body)))
 
 
 def dce_program(stats: list[Stat]) -> list[Stat]:
     locals_, aliases = collect_scope(stats, [])
-    engine = _Dce(locals_, aliases)
+    captured = _captured_vars(stats) & locals_
+    engine = _Dce(locals_, aliases, captured)
     body, _ = engine.block(stats, set())
     return _prune_declarations(body)
 
 
 def simplify_tree(stats: list[Stat], live_out: set[str]) -> list[Stat]:
+    locals_, _ = collect_scope(stats, [])
+    captured = _captured_vars(stats) & locals_
     count = len(stats)
     live_after: list[set[str]] = [set() for _ in range(count)]
     live = set(live_out)
     for i in range(count - 1, -1, -1):
         live_after[i] = set(live)
-        live = _ue(stats[i]) if isinstance(stats[i], Return) else (live - _kills(stats[i])) | _ue(stats[i])
+        extra = captured if (captured and any(isinstance(n, (Call, MethodCall, FunctionExpr, Return)) for n in _walk(stats[i]))) else set()
+        live = (_ue(stats[i]) if isinstance(stats[i], Return) else (live - _kills(stats[i])) | _ue(stats[i])) | extra
     rebuilt = [_simplify_stat(stat, live_after[i]) for i, stat in enumerate(stats)]
-    return simplify_stats(rebuilt, live_out, True)
+    return simplify_stats(rebuilt, live_out | captured, True)
 
 
 def _free_names(fn: FunctionExpr) -> set[str]:
@@ -536,8 +551,13 @@ def _slice(preamble: list[Stat], needed: set[str]) -> list[Stat]:
     needed = set(needed)
     kept: list[Stat] = []
     for item in reversed(preamble):
-        if defs_of(item) & needed:
+        defs = defs_of(item)
+        if defs & needed:
             kept.append(item)
+            if isinstance(item, Assign) and all(isinstance(t, Name) for t in item.targets):
+                needed -= defs
+            elif isinstance(item, LocalAssign):
+                needed -= defs
             needed |= _reads(item)
     kept.reverse()
     return kept

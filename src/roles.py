@@ -168,9 +168,6 @@ def find_roles(root, dispatcher) -> Roles | None:
         for expr in node.exprs:
             if isinstance(expr, FunctionExpr) and any(item is dispatcher.while_stat for item in _walk(expr)):
                 host, disp_fn = node, expr
-                break
-        if host is not None:
-            break
     if disp_fn is None or len(disp_fn.params) < 4:
         return None
     roles = Roles(disp_fn.params[0], disp_fn.params[1], disp_fn.params[2], disp_fn.params[3])
@@ -178,10 +175,21 @@ def find_roles(root, dispatcher) -> Roles | None:
     for stat in reversed(disp_fn.body.stats):
         if isinstance(stat, Return) and len(stat.exprs) == 1 and isinstance(stat.exprs[0], Call):
             call = stat.exprs[0]
-            if isinstance(call.func, Name) and len(call.args) == 1 and isinstance(call.args[0], Name):
-                roles.unpack = call.func.name
-                roles.ret_reg = call.args[0].name
-                break
+            if isinstance(call.func, Name) and len(call.args) == 1:
+                arg0 = call.args[0]
+                if isinstance(arg0, Name):
+                    roles.unpack = call.func.name
+                    roles.ret_reg = arg0.name
+                    break
+                if (
+                    call.func.name == "unpack" and isinstance(arg0, Table) and len(arg0.fields) == 1
+                    and arg0.fields[0].key is None and isinstance(arg0.fields[0].value, Call)
+                ):
+                    inner_call = arg0.fields[0].value
+                    if isinstance(inner_call.func, Name) and len(inner_call.args) == 1 and isinstance(inner_call.args[0], Name):
+                        roles.unpack = inner_call.func.name
+                        roles.ret_reg = inner_call.args[0].name
+                        break
 
     best = None
     for node in _walk(root):
@@ -202,31 +210,60 @@ def find_roles(root, dispatcher) -> Roles | None:
             elif kind == "env":
                 roles.env = param
 
-    if len(disp_fn.params) >= 5:
+    from .ast_nodes import Block, LocalAssign
+    enclosing_block = None
+    for node in _walk(root):
+        if isinstance(node, Block) and host in node.stats:
+            enclosing_block = node
+            break
+
+    if roles.env is None and enclosing_block is not None:
+        for stat in enclosing_block.stats:
+            if (
+                isinstance(stat, Assign) and len(stat.targets) == 1 and len(stat.exprs) == 1
+                and isinstance(stat.targets[0], Name) and isinstance(stat.exprs[0], Index)
+                and isinstance(stat.exprs[0].obj, Name) and stat.exprs[0].obj.name == "T"
+                and isinstance(stat.exprs[0].key, Number) and stat.exprs[0].key.text == "1"
+            ):
+                roles.env = stat.targets[0].name
+                break
+
+    if roles.env is None and len(disp_fn.params) >= 5:
         roles.env = disp_fn.params[4]
 
+    candidates_assign: list[tuple[str, FunctionExpr]] = []
     for target, expr in zip(host.targets, host.exprs):
-        if not isinstance(target, Name) or not isinstance(expr, FunctionExpr):
-            continue
+        if isinstance(target, Name) and isinstance(expr, FunctionExpr):
+            candidates_assign.append((target.name, expr))
+    if enclosing_block is not None:
+        for stat in enclosing_block.stats:
+            if stat is host:
+                continue
+            if isinstance(stat, Assign) and len(stat.targets) == 1 and len(stat.exprs) == 1 and isinstance(stat.targets[0], Name) and isinstance(stat.exprs[0], FunctionExpr):
+                candidates_assign.append((stat.targets[0].name, stat.exprs[0]))
+            elif isinstance(stat, LocalAssign) and len(stat.names) == 1 and len(stat.exprs) == 1 and isinstance(stat.exprs[0], FunctionExpr):
+                candidates_assign.append((stat.names[0], stat.exprs[0]))
+
+    for tname, expr in candidates_assign:
         if _is_call_wrapper(expr):
-            roles.call = target.name
+            roles.call = tname
             continue
         if _is_pack(expr):
-            roles.pack = target.name
+            roles.pack = tname
             continue
         alloc = _is_alloc(expr)
         if alloc is not None:
-            roles.alloc = target.name
+            roles.alloc = tname
             roles.refcount = alloc[1]
             continue
         release = _is_release(expr)
         if release is not None:
-            roles.release = target.name
+            roles.release = tname
             roles.refcount = roles.refcount or release[0]
             roles.cells = release[1]
             continue
         if _is_retain(expr):
-            roles.retain = target.name
+            roles.retain = tname
     return roles
 
 

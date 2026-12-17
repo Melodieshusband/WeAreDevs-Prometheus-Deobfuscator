@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from .ast_nodes import Block, Expr, If, Name, Stat, While
+from .ast_nodes import Assign, Block, Expr, If, Name, Stat, UnOp, While
 from .visitor import find_while_loops
 
 
@@ -32,6 +32,21 @@ def _tree_weight(stats: list[Stat]) -> int:
     return weight
 
 
+def _resolve_cond(cond: Expr, prologue: list[Stat]) -> Expr:
+    if isinstance(cond, Name) and prologue:
+        last = prologue[-1]
+        if (
+            isinstance(last, Assign) and len(last.targets) == 1 and len(last.exprs) == 1
+            and isinstance(last.targets[0], Name) and last.targets[0].name == cond.name
+        ):
+            return last.exprs[0]
+    if isinstance(cond, UnOp) and cond.op == "not" and isinstance(cond.operand, Name):
+        inner = _resolve_cond(cond.operand, prologue)
+        if inner is not cond.operand:
+            return UnOp("not", inner)
+    return cond
+
+
 def _collect_leaves(stats: list[Stat], path: list[tuple[Expr, bool]] | None = None) -> list[LeafBranch]:
     path = path or []
     prologue: list[Stat] = []
@@ -40,11 +55,12 @@ def _collect_leaves(stats: list[Stat], path: list[tuple[Expr, bool]] | None = No
             leaves: list[LeafBranch] = []
             failed: list[tuple[Expr, bool]] = []
             for clause in stat.clauses:
-                branch_path = path + failed + [(clause.cond, True)]
+                resolved_cond = _resolve_cond(clause.cond, prologue) if not failed else clause.cond
+                branch_path = path + failed + [(resolved_cond, True)]
                 for leaf in _collect_leaves(clause.body.stats, branch_path):
                     leaf.stats = prologue + leaf.stats
                     leaves.append(leaf)
-                failed.append((clause.cond, False))
+                failed.append((resolved_cond, False))
             if stat.orelse is not None:
                 for leaf in _collect_leaves(stat.orelse.stats, path + failed):
                     leaf.stats = prologue + leaf.stats
@@ -54,7 +70,7 @@ def _collect_leaves(stats: list[Stat], path: list[tuple[Expr, bool]] | None = No
     return [LeafBranch(path=path, stats=prologue)]
 
 
-def find_dispatcher(block: Block) -> Dispatcher:
+def find_dispatcher_candidates(block: Block) -> list[Dispatcher]:
     candidates = []
     for loop in find_while_loops(block):
         if isinstance(loop.cond, Name):
@@ -62,9 +78,15 @@ def find_dispatcher(block: Block) -> Dispatcher:
     if not candidates:
         raise ValueError("no dispatcher-shaped while loop found")
     candidates.sort(key=lambda item: item[0], reverse=True)
-    _, state_name, loop = candidates[0]
-    dispatcher = Dispatcher(state_var=state_name, while_stat=loop)
-    dispatcher.leaves = _collect_leaves(loop.body.stats)
-    for index, leaf in enumerate(dispatcher.leaves):
-        leaf.index = index
-    return dispatcher
+    result: list[Dispatcher] = []
+    for _, state_name, loop in candidates:
+        dispatcher = Dispatcher(state_var=state_name, while_stat=loop)
+        dispatcher.leaves = _collect_leaves(loop.body.stats)
+        for index, leaf in enumerate(dispatcher.leaves):
+            leaf.index = index
+        result.append(dispatcher)
+    return result
+
+
+def find_dispatcher(block: Block) -> Dispatcher:
+    return find_dispatcher_candidates(block)[0]
